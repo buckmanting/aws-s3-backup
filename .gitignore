@@ -1,0 +1,6 @@
+.DS_Store
+*.log
+backup.yml
+__pycache__/
+.pytest_cache/
+logs/

@@ -1,0 +1,36 @@
+aws:
+  profile: personal-backups
+  bucket: example-backup-bucket
+  region: eu-west-2
+  storage_class: STANDARD_IA
+  s3:
+    max_concurrent_requests: 30
+    max_queue_size: 10000
+    multipart_threshold: 64MB
+    multipart_chunksize: 16MB
+
+runtime:
+  host_id: aaron-macbook-pro
+
+path_source_default_excludes:
+  - "*/node_modules/*"
+  - "*/.cache/*"
+  - "*/Library/Caches/*"
+  - "*.tmp"
+  - "*.temp"
+  - "*.vmdk"
+  - "*.vdi"
+  - "*.qcow2"
+
+sources:
+  - label: documents
+    kind: path
+    path: /Users/your-user/Documents
+    excludes:
+      - "*/.Trash/*"
+
+  - label: time-machine-hdd
+    kind: timemachine_volume
+    path: /Volumes/Time Machine
+    excludes:
+      - "*/.Spotlight-V100/*"
