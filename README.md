@@ -9,6 +9,7 @@ The Time Machine upload is an offsite file mirror only. It is not a native Time 
 ## Files
 
 - `backup.sh`: main backup runner
+- `healthcheck.sh`: companion watchdog for missed runs and stale success detection
 - `install.sh`: installs missing dependencies with Homebrew and installs `PyYAML`
 - `scripts/parse_config.py`: validates and normalizes the YAML config
 - `backup.example.yml`: example config to copy into your real config
@@ -70,6 +71,16 @@ aws:
 runtime:
   host_id: aaron-macbook-pro
 
+notifications:
+  sns_topic_arn: arn:aws:sns:eu-west-2:123456789012:aws-sync-alerts
+  long_run_hours:
+    - 12
+    - 48
+    - 120
+    - 168
+  max_hours_between_runs: 192
+  max_hours_since_success: 192
+
 path_source_default_excludes:
   - "*/node_modules/*"
   - "*/.cache/*"
@@ -99,6 +110,11 @@ sources:
 - `aws.s3.multipart_chunksize`: optional multipart chunk size such as `16MB`
 - `aws.s3.max_bandwidth`: optional throughput cap such as `50MB/s`
 - `runtime.host_id`: optional stable machine identifier for S3 prefixes; if omitted, the hostname is sanitized and used automatically
+- `notifications.sns_topic_arn`: optional SNS topic ARN for email or other SNS subscriptions
+- `notifications.command`: optional absolute path to a custom notifier executable; the script receives event details via arguments and environment variables
+- `notifications.long_run_hours`: optional list of long-run alert thresholds in hours; defaults to `12`, `48`, `120`, and `168`
+- `notifications.max_hours_between_runs`: optional hourly limit used by `healthcheck.sh` to alert if no run has started recently; defaults to `192`
+- `notifications.max_hours_since_success`: optional hourly limit used by `healthcheck.sh` to alert if no successful run has completed recently; defaults to `192`
 - `path_source_default_excludes`: exclude patterns applied only to `path` sources
 - `sources`: one or more source definitions
 
@@ -130,6 +146,92 @@ On fully successful runs, the script also updates:
 s3://<bucket>/<host_id>/_meta/last-success.json
 ```
 
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    subgraph Mac["macOS Host"]
+        CronWeekly["Cron / manual trigger<br/>Sunday 23:00 or on-demand"]
+        CronHourly["Hourly cron watchdog"]
+        Backup["backup.sh"]
+        Health["healthcheck.sh"]
+        Parser["scripts/parse_config.py"]
+        Config["backup.yml"]
+        Sources["Configured absolute path sources"]
+        TM["External Time Machine HDD"]
+        Logs["Run logs<br/>latest.log"]
+        State["Local state files<br/>current-run / last-run / last-success"]
+        TempAWS["Temporary AWS config overlay<br/>S3 transfer tuning"]
+        Hook["Optional notification command"]
+    end
+
+    subgraph AWS["AWS"]
+        S3["S3 bucket<br/>host_id/sources/...<br/>host_id/time-machine/..."]
+        Marker["S3 success marker<br/>_meta/last-success.json"]
+        SNS["SNS topic<br/>email / other subscribers"]
+    end
+
+    CronWeekly --> Backup
+    CronHourly --> Health
+    Config --> Backup
+    Config --> Health
+    Backup --> Parser
+    Health --> Parser
+    Backup --> TempAWS
+    Sources --> Backup
+    TM --> Backup
+    Backup --> Logs
+    Backup --> State
+    Health --> Logs
+    Health --> State
+    Backup --> S3
+    Backup --> Marker
+    Backup --> SNS
+    Health --> SNS
+    Backup --> Hook
+    Health --> Hook
+```
+
+## Backup Flow
+
+```mermaid
+flowchart TD
+    A["Start: backup.sh --config ..."] --> B["Acquire lock with lockf"]
+    B -->|Lock held by another run| C["Log 'already running'<br/>Exit 3"]
+    B -->|Lock acquired| D["Initialize logging and state files"]
+    D --> E["Preflight environment<br/>aws, python, config parser"]
+    E --> F["Parse and validate YAML config<br/>via parse_config.py"]
+    F --> G["Read manifest metadata<br/>AWS profile, bucket, host_id, excludes, notifications"]
+    G --> H["Validate AWS profile"]
+    H --> I["Apply temporary AWS CLI S3 tuning overlay"]
+    I --> J["Start long-run watchdog"]
+    J --> K["Iterate sources"]
+
+    K --> L["For each source:<br/>check path exists and is readable"]
+    L -->|Missing| M["Mark skipped<br/>partial failure = true"]
+    L -->|Unreadable / invalid| N["Mark failed<br/>partial failure = true"]
+    L -->|Readable| O["Log directory tree"]
+    O --> P["Run aws s3 sync"]
+    P -->|Success| Q["Mark source successful"]
+    P -->|Failure| R["Mark source failed<br/>partial failure = true"]
+
+    M --> S{"More sources?"}
+    N --> S
+    Q --> S
+    R --> S
+    S -->|Yes| L
+    S -->|No| T{"Any partial failure?"}
+
+    T -->|No| U["Upload S3 success marker"]
+    U --> V["Write final status<br/>success"]
+    V --> W["Cleanup state<br/>Exit 0"]
+
+    T -->|Yes| X["Skip success marker"]
+    X --> Y["Write final status<br/>partial failure"]
+    Y --> Z["Send failure notification if configured"]
+    Z --> AA["Cleanup state<br/>Exit 2"]
+```
+
 ## Usage
 
 Manual run:
@@ -145,6 +247,8 @@ Dry run:
 ```
 
 The script uses `lockf` to prevent overlapping runs. If a cron run is already in progress and you trigger a manual run, the second invocation exits without starting another sync.
+
+If another run already holds the lock, the second invocation exits cleanly with code `3`.
 
 S3 transfer tuning under `aws.s3` is applied per run through a temporary AWS config overlay. The script does not rewrite your global `~/.aws/config`.
 
@@ -172,12 +276,38 @@ Before each source sync, the script logs a tree view of the directory it is abou
 
 The terminal output also shows high-level progress in the form of source counters and a final status summary with totals for successful, failed, and skipped sources.
 
+The backup runner also writes small state files under `~/Library/Logs/aws-sync/state/` so `healthcheck.sh` can detect long-running jobs, missed weekly starts, and stale successful runs.
+
 If a source lives under a macOS protected location such as `Music`, `Documents`, `Desktop`, `Pictures`, or on an attached external volume, the process running `backup.sh` must have permission to read it. If not, the script now logs a clear source-access error instead of raw `find` output, but the underlying fix is still to grant the runner the required macOS privacy permissions.
+
+## Notifications
+
+The recommended alerting path is an SNS topic with an email subscription. That keeps the project self-contained because the scripts already use the AWS CLI.
+
+`backup.sh` can emit alert notifications for:
+
+- partial or fatal backup failures
+- long-running backup jobs at the configured hour thresholds
+
+`healthcheck.sh` is intended to run separately, usually hourly, and can emit alert notifications for:
+
+- a weekly backup not starting within the configured maximum age
+- no successful backup completing within the configured maximum age
+- a long-running backup that is still active when the hourly check runs
+
+If you prefer a different notification path, set `notifications.command` to an absolute executable path. The scripts call it with four arguments:
+
+```text
+<event> <severity> <subject> <message>
+```
+
+They also export environment variables such as `AWS_SYNC_EVENT`, `AWS_SYNC_SEVERITY`, `AWS_SYNC_SUBJECT`, `AWS_SYNC_MESSAGE`, `AWS_SYNC_CONFIG_PATH`, `AWS_SYNC_HOST_ID`, `AWS_SYNC_BUCKET`, and `AWS_SYNC_PROFILE`.
 
 ## Exit Codes
 
 - `0`: all configured sources synced successfully
 - `2`: one or more sources were missing or failed, but the script continued with the rest
+- `3`: the run exited without doing work because another backup instance already held the lock
 - `1`: fatal configuration or environment problem
 
 ## Cron
@@ -191,6 +321,14 @@ Install a cron entry for Sunday at 23:00 local machine time:
 The script sets a safe PATH internally as well, but keeping the cron PATH explicit avoids surprises.
 
 Even with cron redirection enabled, every run still writes its own detailed log file under `~/Library/Logs/aws-sync/`.
+
+To detect a missed weekly run or a stale successful backup, add an hourly health check:
+
+```cron
+0 * * * * PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /absolute/path/healthcheck.sh --config /absolute/path/to/backup.yml >> "$HOME/Library/Logs/aws-sync-healthcheck.log" 2>&1
+```
+
+The hourly check is what lets the project alert on "the weekly job failed to run" instead of only alerting on failures inside a run that already started.
 
 ## Restore Expectations
 

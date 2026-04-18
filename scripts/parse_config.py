@@ -81,6 +81,23 @@ def require_positive_int_string(value, label: str) -> str:
     fail(f"{label} must be a positive integer.")
 
 
+def require_positive_int_list(value, label: str):
+    if value is None:
+        return []
+    if not isinstance(value, list) or not value:
+        fail(f"{label} must be a non-empty list of positive integers.")
+
+    result = []
+    for index, item in enumerate(value):
+        result.append(
+            require_positive_int_string(
+                item,
+                f"{label}[{index}]",
+            )
+        )
+    return result
+
+
 def require_string_list(value, label: str):
     if value is None:
         return []
@@ -179,6 +196,7 @@ def main() -> None:
     config = require_mapping(payload, "root")
     aws = require_mapping(config.get("aws"), "aws")
     runtime = require_mapping(config.get("runtime", {}), "runtime")
+    notifications = require_mapping(config.get("notifications", {}), "notifications")
     sources = config.get("sources")
 
     if not isinstance(sources, list) or not sources:
@@ -194,6 +212,11 @@ def main() -> None:
     aws_s3_multipart_threshold = ""
     aws_s3_multipart_chunksize = ""
     aws_s3_max_bandwidth = ""
+    notifications_sns_topic_arn = ""
+    notifications_command = ""
+    notifications_long_run_hours_csv = "12,48,120,168"
+    notifications_max_hours_between_runs = "192"
+    notifications_max_hours_since_success = "192"
 
     if aws.get("region") is not None:
         aws_region = require_string(aws.get("region"), "aws.region")
@@ -231,6 +254,38 @@ def main() -> None:
             "aws.s3.max_bandwidth",
         )
 
+    if notifications.get("sns_topic_arn") is not None:
+        notifications_sns_topic_arn = require_string(
+            notifications.get("sns_topic_arn"),
+            "notifications.sns_topic_arn",
+        )
+
+    if notifications.get("command") is not None:
+        notifications_command = require_absolute_path(
+            notifications.get("command"),
+            "notifications.command",
+        )
+
+    if notifications.get("long_run_hours") is not None:
+        notifications_long_run_hours_csv = ",".join(
+            require_positive_int_list(
+                notifications.get("long_run_hours"),
+                "notifications.long_run_hours",
+            )
+        )
+
+    if notifications.get("max_hours_between_runs") is not None:
+        notifications_max_hours_between_runs = require_positive_int_string(
+            notifications.get("max_hours_between_runs"),
+            "notifications.max_hours_between_runs",
+        )
+
+    if notifications.get("max_hours_since_success") is not None:
+        notifications_max_hours_since_success = require_positive_int_string(
+            notifications.get("max_hours_since_success"),
+            "notifications.max_hours_since_success",
+        )
+
     host_id_value = runtime.get("host_id") or socket.gethostname()
     host_id = sanitize_host_id(require_string(host_id_value, "runtime.host_id"))
 
@@ -248,6 +303,11 @@ def main() -> None:
     emit_line("META", "aws_s3_multipart_threshold", aws_s3_multipart_threshold)
     emit_line("META", "aws_s3_multipart_chunksize", aws_s3_multipart_chunksize)
     emit_line("META", "aws_s3_max_bandwidth", aws_s3_max_bandwidth)
+    emit_line("META", "notifications_sns_topic_arn", notifications_sns_topic_arn)
+    emit_line("META", "notifications_command", notifications_command)
+    emit_line("META", "notifications_long_run_hours_csv", notifications_long_run_hours_csv)
+    emit_line("META", "notifications_max_hours_between_runs", notifications_max_hours_between_runs)
+    emit_line("META", "notifications_max_hours_since_success", notifications_max_hours_since_success)
     emit_line("META", "host_id", host_id)
 
     for pattern in default_excludes:

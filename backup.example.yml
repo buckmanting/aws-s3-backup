@@ -12,6 +12,17 @@ aws:
 runtime:
   host_id: aaron-macbook-pro
 
+notifications:
+  sns_topic_arn: arn:aws:sns:eu-west-2:123456789012:aws-sync-alerts
+  # command: /absolute/path/to/aws-sync-notify.sh
+  long_run_hours:
+    - 12
+    - 48
+    - 120
+    - 168
+  max_hours_between_runs: 192
+  max_hours_since_success: 192
+
 path_source_default_excludes:
   - "*/node_modules/*"
   - "*/.cache/*"
